@@ -1,0 +1,8 @@
+# ArbiScope — dependencias.
+# Objetivo: Python 3.11+ (probado también en 3.9 para CI local).
+# Un solo proceso/worker; ver README para el porqué.
+
+fastapi>=0.110
+uvicorn[standard]>=0.27      # incluye websockets + httptools para el servidor ASGI
+websockets>=12,<14           # cliente WS hacia los exchanges (API estable)
+gunicorn>=21.2               # despliegue en EC2 con un único UvicornWorker

@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Runtime artifacts
+arbiscope.db
+*.db
+*.sqlite3
+*.log
+
+# Tooling / editor
+.claude/
+.DS_Store
+.idea/
+.vscode/

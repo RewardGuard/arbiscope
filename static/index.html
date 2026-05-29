@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ArbiScope — Detección de arbitraje BTC/USDT</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2230; --border: #30363d;
+    --txt: #c9d1d9; --muted: #8b949e; --green: #3fb950; --red: #f85149;
+    --amber: #d29922; --blue: #58a6ff; --accent: #1f6feb;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--txt);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, monospace;
+    font-size: 14px; line-height: 1.4;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10; flex-wrap: wrap; gap: 8px;
+  }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .5px; }
+  header h1 span { color: var(--blue); }
+  .sub { color: var(--muted); font-size: 12px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; background: var(--panel2); border: 1px solid var(--border);
+    font-size: 12px; margin-left: 6px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.off { background: var(--red); }
+  main { padding: 16px 20px; display: grid; gap: 16px;
+         grid-template-columns: repeat(12, 1fr); }
+  .card { background: var(--panel); border: 1px solid var(--border);
+          border-radius: 10px; padding: 14px 16px; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px;
+             color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+  .col-12 { grid-column: span 12; } .col-8 { grid-column: span 8; }
+  .col-6 { grid-column: span 6; } .col-4 { grid-column: span 4; }
+  .col-3 { grid-column: span 3; }
+  @media (max-width: 1100px) { .col-8,.col-6,.col-4,.col-3 { grid-column: span 12; } }
+
+  .quotes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .quote { background: var(--panel2); border: 1px solid var(--border);
+           border-radius: 8px; padding: 12px; }
+  .quote .name { display: flex; align-items: center; gap: 8px; font-weight: 700;
+                 text-transform: capitalize; margin-bottom: 8px; }
+  .quote .row { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+  .quote .bid { color: var(--green); } .quote .ask { color: var(--red); }
+  .quote .q { color: var(--muted); font-size: 12px; }
+  .quote .status { font-size: 11px; color: var(--muted); margin-top: 6px;
+                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .big { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px 18px; }
+  .metric .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  .metric .val { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .pos { color: var(--green); } .neg { color: var(--red); } .neu { color: var(--txt); }
+
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  th:first-child, td:first-child { text-align: left; }
+  tbody tr:hover { background: var(--panel2); }
+  td.reason { text-align: left; color: var(--muted); font-size: 12px; max-width: 360px;
+              white-space: normal; }
+  .tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; font-weight: 600; }
+  .tag.exec { background: rgba(63,185,80,.15); color: var(--green); border: 1px solid rgba(63,185,80,.4); }
+  .tag.rej { background: rgba(248,81,73,.12); color: var(--red); border: 1px solid rgba(248,81,73,.35); }
+  .tag.part { background: rgba(210,153,34,.15); color: var(--amber); border: 1px solid rgba(210,153,34,.4); }
+
+  .banner { padding: 10px 14px; border-radius: 8px; font-weight: 600; margin-bottom: 10px; }
+  .banner.ok { background: rgba(63,185,80,.12); color: var(--green); border: 1px solid rgba(63,185,80,.35); }
+  .banner.tripped { background: rgba(248,81,73,.14); color: var(--red); border: 1px solid rgba(248,81,73,.4); }
+  canvas { width: 100%; height: 180px; display: block; }
+  .legend { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .empty { color: var(--muted); font-style: italic; padding: 8px 0; }
+  .wallets td { font-size: 12px; }
+  footer { padding: 10px 20px 30px; color: var(--muted); font-size: 12px; }
+  code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Arbi<span>Scope</span></h1>
+    <div class="sub">Detección y simulación de arbitraje BTC/USDT · rentabilidad NETA tras fees, slippage y rebalanceo</div>
+  </div>
+  <div id="statusbar"></div>
+</header>
+
+<main>
+  <!-- Cotizaciones en vivo -->
+  <section class="card col-8">
+    <h2>Cotizaciones en vivo (top-of-book)</h2>
+    <div class="quotes" id="quotes"></div>
+  </section>
+
+  <!-- Mejor spread cruzado -->
+  <section class="card col-4">
+    <h2>Mejor spread cruzado</h2>
+    <div id="spread"></div>
+  </section>
+
+  <!-- Oportunidades -->
+  <section class="card col-12">
+    <h2>Oportunidades detectadas — ejecutadas vs. rechazadas (con motivo)</h2>
+    <table id="opps">
+      <thead><tr>
+        <th>Par (compra → venta)</th><th>Bruto %</th><th>Bruto $</th>
+        <th>Fees $</th><th>Slip $</th><th>Rebal $</th>
+        <th>Neto $</th><th>Neto %</th><th>Estado</th><th>Motivo</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <!-- P&L + gráfico -->
+  <section class="card col-8">
+    <h2>P&amp;L acumulado (neto = operaciones − rebalanceo)</h2>
+    <canvas id="chart" width="900" height="180"></canvas>
+    <div class="legend" id="chartlegend"></div>
+  </section>
+
+  <!-- Resumen -->
+  <section class="card col-4">
+    <h2>Resumen de simulación</h2>
+    <div class="metrics" id="summary"></div>
+  </section>
+
+  <!-- Riesgo -->
+  <section class="card col-4">
+    <h2>Riesgo · Circuit breaker</h2>
+    <div id="risk"></div>
+  </section>
+
+  <!-- Operaciones -->
+  <section class="card col-8">
+    <h2>Historial de operaciones</h2>
+    <table id="trades">
+      <thead><tr>
+        <th>Hora</th><th>Par</th><th>Qty BTC</th><th>P.Compra</th><th>P.Venta</th>
+        <th>Fees $</th><th>Slip $</th><th>P&amp;L $</th><th></th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="legend">Rebalanceos: <span id="rebal"></span></div>
+  </section>
+
+  <!-- Wallets -->
+  <section class="card col-4">
+    <h2>Wallets pre-fondeadas</h2>
+    <table class="wallets" id="wallets">
+      <thead><tr><th>Exchange</th><th>USDT</th><th>BTC</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</main>
+
+<footer id="footer"></footer>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+
+  // ---- Formateadores -------------------------------------------------- //
+  const nf2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const usd = (x) => (x == null ? "—" : "$" + nf2.format(x));
+  const pct = (x) => (x == null ? "—" : (x * 100).toFixed(4) + "%");
+  const btc = (x) => (x == null ? "—" : Number(x).toFixed(5));
+  const sgn = (x) => (x > 0 ? "pos" : x < 0 ? "neg" : "neu");
+  const hhmmss = (ts) => new Date(ts * 1000).toLocaleTimeString("es-ES");
+
+  // ---- Estado del gráfico (cliente) ----------------------------------- //
+  const pnlSeries = [];
+  const MAX_POINTS = 400;
+
+  // ---- Render --------------------------------------------------------- //
+  function renderStatus(d) {
+    const m = d.markets || {};
+    let html = "";
+    for (const ex of Object.keys(m)) {
+      const on = m[ex].connected;
+      html += `<span class="pill"><span class="dot ${on ? "on" : "off"}"></span>${ex}</span>`;
+    }
+    html += `<span class="pill">👁 ${d.clients} dashboards</span>`;
+    $("statusbar").innerHTML = html;
+  }
+
+  function renderQuotes(m) {
+    let html = "";
+    for (const ex of Object.keys(m)) {
+      const q = m[ex];
+      html += `
+        <div class="quote">
+          <div class="name"><span class="dot ${q.connected ? "on" : "off"}"></span>${ex}</div>
+          <div class="row"><span class="bid">bid ${nf2.format(q.bid)}</span><span class="q">${btc(q.bid_qty)}</span></div>
+          <div class="row"><span class="ask">ask ${nf2.format(q.ask)}</span><span class="q">${btc(q.ask_qty)}</span></div>
+          <div class="status">${q.last_status || ""}</div>
+        </div>`;
+    }
+    $("quotes").innerHTML = html;
+  }
+
+  function renderSpread(s) {
+    if (!s) { $("spread").innerHTML = `<div class="empty">Esperando ≥2 streams…</div>`; return; }
+    const cls = sgn(s.spread);
+    $("spread").innerHTML = `
+      <div class="big ${cls}">${pct(s.spread_pct)}</div>
+      <div class="sub">${usd(s.spread)} por BTC (bruto, antes de costes)</div>
+      <div style="margin-top:8px">
+        comprar <b>${s.buy_exchange}</b> @ ${nf2.format(s.best_ask)}<br>
+        vender <b>${s.sell_exchange}</b> @ ${nf2.format(s.best_bid)}
+      </div>`;
+  }
+
+  function renderOpps(opps) {
+    const tb = $("opps").querySelector("tbody");
+    if (!opps || !opps.length) { tb.innerHTML = `<tr><td colspan="10" class="empty">Sin libros cruzados ahora mismo.</td></tr>`; return; }
+    tb.innerHTML = opps.map((o) => {
+      const tag = o.executable ? `<span class="tag exec">EJECUTABLE</span>` : `<span class="tag rej">RECHAZADA</span>`;
+      return `<tr>
+        <td>${o.buy_exchange} → ${o.sell_exchange}</td>
+        <td class="${sgn(o.gross_pct)}">${pct(o.gross_pct)}</td>
+        <td>${usd(o.gross_spread)}</td>
+        <td class="neg">${usd(o.fees_total)}</td>
+        <td class="neg">${usd(o.slippage_cost)}</td>
+        <td class="neg">${usd(o.rebalance_cost)}</td>
+        <td class="${sgn(o.net_profit)}"><b>${usd(o.net_profit)}</b></td>
+        <td class="${sgn(o.net_pct)}">${pct(o.net_pct)}</td>
+        <td>${tag}</td>
+        <td class="reason">${o.executable ? "neto &gt; umbral" : o.reason}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderTrades(trades) {
+    const tb = $("trades").querySelector("tbody");
+    if (!trades || !trades.length) { tb.innerHTML = `<tr><td colspan="9" class="empty">Aún no se ha ejecutado ninguna operación (lo normal: casi todos los cruces son negativos tras costes).</td></tr>`; return; }
+    tb.innerHTML = trades.map((t) => `
+      <tr>
+        <td>${hhmmss(t.ts)}</td>
+        <td>${t.buy_exchange} → ${t.sell_exchange}</td>
+        <td>${btc(t.qty)}</td>
+        <td>${nf2.format(t.avg_buy_price)}</td>
+        <td>${nf2.format(t.avg_sell_price)}</td>
+        <td class="neg">${usd(t.fees)}</td>
+        <td class="neg">${usd(t.slippage)}</td>
+        <td class="${sgn(t.pnl)}"><b>${usd(t.pnl)}</b></td>
+        <td>${t.partial ? `<span class="tag part">PARCIAL</span>` : ""}</td>
+      </tr>`).join("");
+  }
+
+  function renderRebal(rebs) {
+    if (!rebs || !rebs.length) { $("rebal").textContent = "ninguno todavía"; return; }
+    $("rebal").innerHTML = rebs.map((r) =>
+      `${hhmmss(r.ts)} (${btc(r.btc_moved)} BTC, coste ${usd(r.cost_usdt)})`).join(" · ");
+  }
+
+  function renderSummary(s) {
+    if (!s) return;
+    const net = s.cumulative_pnl, real = s.realized_pnl, reb = s.rebalance_cost_total;
+    $("summary").innerHTML = `
+      <div class="metric"><div class="label">P&amp;L neto</div><div class="val ${sgn(net)}">${usd(net)}</div></div>
+      <div class="metric"><div class="label">Operaciones</div><div class="val neu">${s.num_trades}</div></div>
+      <div class="metric"><div class="label">P&amp;L operaciones</div><div class="val ${sgn(real)}">${usd(real)}</div></div>
+      <div class="metric"><div class="label">Coste rebalanceo</div><div class="val neg">${usd(reb)} <span class="sub">(${s.num_rebalances})</span></div></div>
+      <div class="metric"><div class="label">Win rate</div><div class="val neu">${(s.win_rate * 100).toFixed(0)}% <span class="sub">(${s.wins}W/${s.losses}L)</span></div></div>
+      <div class="metric"><div class="label">Valor cartera (MtM)</div><div class="val neu">${usd(s.portfolio_value)}</div><div class="sub">capital ${usd(s.initial_capital)} · incluye exposición BTC</div></div>`;
+  }
+
+  function renderRisk(r) {
+    if (!r) return;
+    const banner = r.paused
+      ? `<div class="banner tripped">⛔ PAUSADO — ${r.reason} · reanuda en ${Math.ceil(r.cooldown_remaining)}s</div>`
+      : `<div class="banner ok">✓ Ejecución activa</div>`;
+    $("risk").innerHTML = banner + `
+      <div class="metrics">
+        <div class="metric"><div class="label">Pérdidas seguidas</div><div class="val neu">${r.consecutive_losses} / ${r.max_consecutive_losses}</div></div>
+        <div class="metric"><div class="label">Disparos</div><div class="val neu">${r.trip_count}</div></div>
+        <div class="metric"><div class="label">Mov. precio (ventana)</div><div class="val ${r.last_price_move_pct > r.circuit_price_move_pct ? "neg" : "neu"}">${pct(r.last_price_move_pct)}</div></div>
+        <div class="metric"><div class="label">Umbral mov.</div><div class="val neu">${pct(r.circuit_price_move_pct)}</div></div>
+      </div>`;
+  }
+
+  function renderWallets(s) {
+    if (!s || !s.wallets) return;
+    const tb = $("wallets").querySelector("tbody");
+    tb.innerHTML = Object.keys(s.wallets).map((ex) => {
+      const w = s.wallets[ex];
+      return `<tr><td>${ex}</td><td>${nf2.format(w.USDT)}</td><td>${btc(w.BTC)}</td></tr>`;
+    }).join("");
+  }
+
+  function renderFooter(c) {
+    if (!c) return;
+    const fees = Object.entries(c.taker_fees).map(([k, v]) => `${k} ${(v * 100).toFixed(3)}%`).join(" · ");
+    $("footer").innerHTML =
+      `Parámetros: símbolo <code>${c.symbol}</code> · fees taker ${fees} · ` +
+      `retiro ${c.withdrawal_btc} BTC · umbral neto ${usd(c.umbral_profit_neto_usdt)} · ` +
+      `exposición máx ${(c.max_exposicion_pct * 100).toFixed(0)}% · ` +
+      `slippage ${(c.slippage_impact_pct_per_btc * 100).toFixed(3)}%/BTC. ` +
+      `Editables en <code>config.py</code>.`;
+  }
+
+  // ---- Gráfico P&L (canvas, sin librerías) ---------------------------- //
+  function drawChart() {
+    const cv = $("chart"), ctx = cv.getContext("2d");
+    const W = cv.width, H = cv.height, pad = 28;
+    ctx.clearRect(0, 0, W, H);
+    if (pnlSeries.length < 2) {
+      ctx.fillStyle = "#8b949e"; ctx.font = "13px monospace";
+      ctx.fillText("Acumulando datos de P&L…", pad, H / 2);
+      return;
+    }
+    const ys = pnlSeries.map((p) => p.v);
+    let lo = Math.min(0, ...ys), hi = Math.max(0, ...ys);
+    if (hi === lo) hi = lo + 1;
+    const x = (i) => pad + (i / (pnlSeries.length - 1)) * (W - 2 * pad);
+    const y = (v) => H - pad - ((v - lo) / (hi - lo)) * (H - 2 * pad);
+
+    // eje cero
+    ctx.strokeStyle = "#30363d"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad, y(0)); ctx.lineTo(W - pad, y(0)); ctx.stroke();
+    ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+    ctx.fillText(usd(hi), 2, y(hi) + 4); ctx.fillText(usd(lo), 2, y(lo) + 4);
+
+    // línea P&L
+    const last = ys[ys.length - 1];
+    ctx.strokeStyle = last >= 0 ? "#3fb950" : "#f85149"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    pnlSeries.forEach((p, i) => { i ? ctx.lineTo(x(i), y(p.v)) : ctx.moveTo(x(i), y(p.v)); });
+    ctx.stroke();
+    // relleno suave
+    ctx.lineTo(x(pnlSeries.length - 1), y(0)); ctx.lineTo(x(0), y(0)); ctx.closePath();
+    ctx.fillStyle = last >= 0 ? "rgba(63,185,80,.10)" : "rgba(248,81,73,.10)"; ctx.fill();
+
+    $("chartlegend").textContent =
+      `${pnlSeries.length} puntos · P&L neto actual ${usd(last)}`;
+  }
+
+  // ---- WebSocket ------------------------------------------------------ //
+  let ws, retry = 1000;
+  function connect() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws.onopen = () => { retry = 1000; };
+    ws.onclose = () => { setTimeout(connect, retry); retry = Math.min(retry * 2, 15000); };
+    ws.onerror = () => ws.close();
+    ws.onmessage = (ev) => {
+      const d = JSON.parse(ev.data);
+      renderStatus(d);
+      renderQuotes(d.markets);
+      renderSpread(d.best_spread);
+      renderOpps(d.opportunities);
+      renderTrades(d.recent_trades);
+      renderRebal(d.recent_rebalances);
+      renderSummary(d.summary);
+      renderRisk(d.risk);
+      renderWallets(d.summary);
+      renderFooter(d.config);
+      if (d.summary) {
+        pnlSeries.push({ t: d.ts, v: d.summary.cumulative_pnl });
+        if (pnlSeries.length > MAX_POINTS) pnlSeries.shift();
+        drawChart();
+      }
+    };
+  }
+  connect();
+})();
+</script>
+</body>
+</html>
