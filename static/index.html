@@ -91,6 +91,33 @@
   .wallets td { font-size: 12px; }
   footer { padding: 10px 20px 30px; color: var(--muted); font-size: 12px; }
   code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+
+  /* --- Task 2: barra de conexión (live/stale/disconnected) --- */
+  .connbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+    padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel); }
+  .connbar .label { color: var(--muted); font-size: 12px; text-transform: uppercase;
+    letter-spacing: .5px; }
+  .cstat { display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+    padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border);
+    text-transform: capitalize; font-weight: 600; }
+  .cstat.live { color: var(--green); border-color: rgba(63,185,80,.45); background: rgba(63,185,80,.08); }
+  .cstat.stale { color: var(--amber); border-color: rgba(210,153,34,.45); background: rgba(210,153,34,.08); }
+  .cstat.disconnected { color: var(--red); border-color: rgba(248,81,73,.45); background: rgba(248,81,73,.08); }
+  .connnote { margin-left: auto; color: var(--muted); font-size: 12px; }
+
+  /* --- Task 2: carril DEMO claramente etiquetado SIMULADO --- */
+  .demoBtn { background: var(--panel2); color: var(--amber); border: 1px solid var(--amber);
+    border-radius: 999px; padding: 6px 14px; font-size: 12px; font-weight: 700;
+    cursor: pointer; font-family: inherit; white-space: nowrap; }
+  .demoBtn.active { background: var(--amber); color: #241a00; }
+  .demoCard { border: 1px dashed var(--amber);
+    background: linear-gradient(180deg, rgba(210,153,34,.07), var(--panel)); }
+  .demoCard h2 { color: var(--amber); }
+  .simbadge { display: inline-block; background: var(--amber); color: #241a00;
+    font-weight: 800; font-size: 10px; padding: 2px 8px; border-radius: 4px;
+    letter-spacing: 1px; margin-left: 8px; vertical-align: middle; }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
@@ -100,9 +127,12 @@
     <div class="sub">Detección y simulación de arbitraje BTC/USDT · rentabilidad NETA tras fees, slippage y rebalanceo</div>
   </div>
   <div style="display:flex; flex-direction:column; align-items:flex-end; gap:8px;">
-    <div class="modeToggle" id="modeToggle">
-      <button data-mode="charity" id="btnCharity">Sin comisiones</button>
-      <button data-mode="real" id="btnReal">Con comisiones</button>
+    <div style="display:flex; gap:8px; align-items:center;">
+      <div class="modeToggle" id="modeToggle">
+        <button data-mode="charity" id="btnCharity">Sin comisiones</button>
+        <button data-mode="real" id="btnReal">Con comisiones</button>
+      </div>
+      <button id="btnDemo" class="demoBtn" title="Inyecta una dislocación SINTÉTICA en un sandbox aparte (libro de $1M, fees reales) para ver el pipeline ejecutar. No usa datos reales como ejecutables.">▶ Demo SIMULADO</button>
     </div>
     <div id="statusbar"></div>
     <div class="modehint" id="modehint"></div>
@@ -110,6 +140,17 @@
 </header>
 
 <main>
+  <!-- Estado de conexión de los streams (Task 2) -->
+  <section class="col-12">
+    <div class="connbar" id="connbar"></div>
+  </section>
+
+  <!-- Carril DEMO sintético (Task 2) — oculto hasta activarlo -->
+  <section class="card demoCard col-12 hidden" id="demoPanel">
+    <h2>Carril de ejecución <span class="simbadge">SIMULADO</span> — dislocación sintética para demostrar el pipeline</h2>
+    <div id="demoBody"></div>
+  </section>
+
   <!-- Cotizaciones en vivo -->
   <section class="card col-8">
     <h2>Cotizaciones en vivo (top-of-book)</h2>
@@ -210,6 +251,63 @@
     }
     html += `<span class="pill">👁 ${d.clients} dashboards</span>`;
     $("statusbar").innerHTML = html;
+  }
+
+  function renderConn(c) {
+    if (!c) { $("connbar").innerHTML = ""; return; }
+    const ex = c.exchanges || {};
+    let html = `<span class="label">Streams</span>`;
+    for (const k of Object.keys(ex)) {
+      const st = ex[k].status;
+      const age = (st === "live" && ex[k].age_sec != null) ? ` · ${ex[k].age_sec}s` : "";
+      html += `<span class="cstat ${st}">${k}: ${st}${age}</span>`;
+    }
+    if (c.all_live) {
+      html += `<span class="connnote">✓ ${c.live_count}/${c.total} en vivo — si la tabla de operaciones reales está vacía es porque el mercado es <b>eficiente</b> (rechazo correcto tras costes), no porque haya un fallo.</span>`;
+    } else if (c.any_live) {
+      html += `<span class="connnote">⚠ ${c.live_count}/${c.total} en vivo — detección degradada con los streams frescos disponibles.</span>`;
+    } else {
+      html += `<span class="connnote" style="color:var(--red)">⛔ Sin streams en vivo — no se detecta con datos obsoletos.</span>`;
+    }
+    $("connbar").innerHTML = html;
+  }
+
+  function renderDemo(dm) {
+    const panel = $("demoPanel");
+    if (!dm || !dm.enabled) {
+      panel.classList.add("hidden");
+      if (demoOn) { demoOn = false; syncDemoBtn(); }
+      return;
+    }
+    panel.classList.remove("hidden");
+    if (!demoOn) { demoOn = true; syncDemoBtn(); }
+    const s = dm.summary || {};
+    const grow = (s.portfolio_value != null && s.initial_capital != null)
+      ? (s.portfolio_value - s.initial_capital) : null;
+    let html = `<div class="metrics" style="grid-template-columns:repeat(4,1fr); margin-bottom:12px">
+      <div class="metric"><div class="label">P&amp;L neto (sim)</div><div class="val ${sgn(s.cumulative_pnl)}">${usd(s.cumulative_pnl)}</div></div>
+      <div class="metric"><div class="label">Operaciones</div><div class="val neu">${s.num_trades || 0}</div></div>
+      <div class="metric"><div class="label">Rebalanceos</div><div class="val neu">${s.num_rebalances || 0}</div></div>
+      <div class="metric"><div class="label">Cartera (MtM)</div><div class="val ${sgn(grow)}">${usd(s.portfolio_value)}</div><div class="sub">capital ${usd(s.initial_capital)} ${grow != null ? "· " + (grow >= 0 ? "+" : "") + usd(grow) : ""}</div></div>
+    </div>`;
+    const trades = dm.recent_trades || [];
+    html += `<table><thead><tr><th>Hora</th><th>Par</th><th>Qty BTC</th><th>P.Compra</th><th>P.Venta</th><th>Fees $</th><th>P&amp;L $</th><th></th></tr></thead><tbody>`;
+    if (!trades.length) {
+      html += `<tr><td colspan="8" class="empty">Sintetizando dislocaciones…</td></tr>`;
+    } else {
+      html += trades.map((t) => `<tr>
+        <td>${hhmmss(t.ts)}</td>
+        <td>${t.buy_exchange} → ${t.sell_exchange}</td>
+        <td>${btc(t.qty)}</td>
+        <td>${nf2.format(t.avg_buy_price)}</td>
+        <td>${nf2.format(t.avg_sell_price)}</td>
+        <td class="neg">${usd(t.fees)}</td>
+        <td class="${sgn(t.pnl)}"><b>${usd(t.pnl)}</b></td>
+        <td>${t.partial ? `<span class="tag part">PARCIAL</span>` : ""}</td></tr>`).join("");
+    }
+    html += `</tbody></table>`;
+    html += `<div class="legend"><b>SIMULADO:</b> dislocación sintética de 0.4% inyectada en un sandbox aparte (MarketState propio, libro de $1M, BD en memoria) con <b>fees REALES 0.10%</b>. No usa cotizaciones reales como ejecutables — existe solo para demostrar el pipeline detección → prioridad → ejecución → fills parciales → rebalanceo → P&L con el MISMO motor y simulador.</div>`;
+    $("demoBody").innerHTML = html;
   }
 
   function renderQuotes(m) {
@@ -394,6 +492,25 @@
   document.querySelectorAll(".modeToggle button").forEach((b) =>
     b.addEventListener("click", () => setMode(b.dataset.mode)));
 
+  // ---- Toggle del carril DEMO (SIMULADO) ------------------------------ //
+  let demoOn = false;
+  function syncDemoBtn() {
+    $("btnDemo").classList.toggle("active", demoOn);
+    $("btnDemo").textContent = demoOn ? "■ Demo SIMULADO (ON)" : "▶ Demo SIMULADO";
+  }
+  async function setDemo(on) {
+    try {
+      await fetch("/demo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: on }),
+      });
+    } catch (e) { /* el próximo tick reflejará el estado real */ }
+  }
+  $("btnDemo").addEventListener("click", () => {
+    demoOn = !demoOn; syncDemoBtn(); setDemo(demoOn);
+  });
+
   // ---- WebSocket ------------------------------------------------------ //
   let ws, retry = 1000;
   function connect() {
@@ -405,6 +522,8 @@
     ws.onmessage = (ev) => {
       const d = JSON.parse(ev.data);
       renderStatus(d);
+      renderConn(d.connection);
+      renderDemo(d.demo);
       renderQuotes(d.markets);
       renderSpread(d.best_spread);
       renderOpps(d.opportunities);
