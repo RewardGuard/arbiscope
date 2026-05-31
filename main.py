@@ -34,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from config import CONFIG
 from state import MarketState
 from engine import detect, best_cross_spread, Opportunity
+from triangular import MultiBookState, detect_triangular
 from simulator import Simulator
 from risk import RiskManager
 from exchanges import CLIENT_CLASSES
@@ -51,6 +52,9 @@ BASE_DIR = Path(__file__).resolve().parent
 # --------------------------------------------------------------------------- #
 cfg = CONFIG
 state = MarketState(cfg.exchanges)
+# Estado multi-símbolo para el arbitraje TRIANGULAR (Task 3). Lo alimentan los
+# mismos clientes WS (ahora suscritos también a ETH/USDT y ETH/BTC).
+tri_state = MultiBookState(cfg.exchanges)
 simulator = Simulator(cfg)
 risk = RiskManager(cfg)
 
@@ -119,6 +123,7 @@ from config import Config as _Config  # noqa: E402
 
 demo_cfg = _Config(capital_inicial_usdt=1_000_000.0)
 demo_state = MarketState(demo_cfg.exchanges)
+demo_tri_state = MultiBookState(demo_cfg.exchanges)
 demo_sim = Simulator(demo_cfg, db_path=":memory:")
 demo_enabled = False
 _demo_last_trade: Optional[dict] = None
@@ -154,6 +159,34 @@ def _synth_demo_quotes(now: float) -> None:
         demo_state.update_quote(ex, bid=bid, ask=ask, bid_qty=5.0, ask_qty=5.0, ts=now)
 
 
+def _synth_demo_triangle(now: float) -> None:
+    """Inyecta una dislocación TRIANGULAR SINTÉTICA en ``demo_tri_state``.
+
+    Ancla BTC/USDT y ETH/USDT a valores plausibles y desajusta ETH/BTC un 0.4%
+    respecto de su valor implícito (ETH-USDT / BTC-USDT), de modo que SIEMPRE
+    exista un ciclo intra-venue ejecutable. Igual que el resto del demo, va
+    marcado ``SIMULADO`` y vive en un estado aparte; jamás toca datos reales.
+    """
+    base_btc = reference_mid(now)
+    if base_btc is None or base_btc <= 0:
+        base_btc = demo_cfg.reference_price_usdt
+    base_eth = base_btc * 0.05                 # ETH ~ 5% de BTC (plausible)
+    fair_ethbtc = base_eth / base_btc          # = 0.05
+    disloc = fair_ethbtc * 0.004               # ETH/BTC 0.4% barato => ciclo fwd +
+    sp_btc = base_btc * 0.0001
+    sp_eth = base_eth * 0.0001
+    sp_eb = fair_ethbtc * 0.0001
+    for ex in demo_cfg.exchanges:
+        demo_tri_state.set_connected(ex, True, "SIMULADO")
+        demo_tri_state.update_quote(ex, "BTC/USDT", bid=base_btc - sp_btc,
+                                    ask=base_btc + sp_btc, bid_qty=50.0, ask_qty=50.0, ts=now)
+        demo_tri_state.update_quote(ex, "ETH/USDT", bid=base_eth - sp_eth,
+                                    ask=base_eth + sp_eth, bid_qty=500.0, ask_qty=500.0, ts=now)
+        ethbtc = fair_ethbtc - disloc
+        demo_tri_state.update_quote(ex, "ETH/BTC", bid=ethbtc - sp_eb,
+                                    ask=ethbtc + sp_eb, bid_qty=5000.0, ask_qty=5000.0, ts=now)
+
+
 async def demo_loop() -> None:
     """Sintetiza y ejecuta el carril DEMO mientras esté habilitado."""
     log.info("bucle DEMO iniciado (síntesis cada %.2fs, deshabilitado por defecto)",
@@ -165,6 +198,7 @@ async def demo_loop() -> None:
             if not demo_enabled:
                 continue
             now = time.time()
+            # Carril espacial sintético.
             _synth_demo_quotes(now)
             opps = detect(demo_state, demo_cfg, now)
             top = opps[0] if opps else None
@@ -172,6 +206,12 @@ async def demo_loop() -> None:
                 trade = demo_sim.execute(top)
                 if trade is not None:
                     _demo_last_trade = trade.to_dict()
+            # Carril triangular sintético (mismo simulador, wallets del venue).
+            _synth_demo_triangle(now)
+            tri_opps = detect_triangular(demo_tri_state, demo_cfg, now)
+            tri_top = tri_opps[0] if tri_opps else None
+            if tri_top is not None and tri_top.executable:
+                demo_sim.execute_triangular(tri_top)
         except asyncio.CancelledError:
             raise
         except Exception:  # nunca dejar morir el bucle por un fallo puntual
@@ -185,6 +225,7 @@ def demo_payload(now: float) -> dict:
     mid = reference_mid(now)
     mark = mid if mid is not None else demo_cfg.reference_price_usdt
     opps = detect(demo_state, demo_cfg, now)
+    tri_opps = detect_triangular(demo_tri_state, demo_cfg, now)
     return {
         "enabled": True,
         "markets": demo_state.snapshot(),
@@ -193,6 +234,12 @@ def demo_payload(now: float) -> dict:
         "recent_trades": [t.to_dict() for t in reversed(demo_sim.trades[-15:])],
         "recent_rebalances": [r.to_dict() for r in reversed(demo_sim.rebalances[-6:])],
         "summary": demo_sim.summary(mark),
+        "triangular": {
+            "opportunities": [o.to_dict() for o in tri_opps[:6]],
+            "recent_trades": [dict(t) for t in reversed(demo_sim.tri_trades[-15:])],
+            "num_trades": demo_sim.num_tri_trades,
+            "tri_pnl": demo_sim.tri_pnl,
+        },
     }
 
 
@@ -245,6 +292,22 @@ def reference_mid(now: float) -> Optional[float]:
     return (book.bid + book.ask) / 2.0
 
 
+def triangular_payload(now: float) -> dict:
+    """Sección `triangular` del payload (carril REAL).
+
+    Detecta ciclos intra-venue sobre los libros reales multi-símbolo. Como el
+    espacial, con fees reales casi siempre sale negativo (mercado eficiente):
+    la tabla vacía es la tesis honesta, no un fallo.
+    """
+    opps = detect_triangular(tri_state, cfg, now)
+    return {
+        "opportunities": [o.to_dict() for o in opps[:6]],
+        "recent_trades": [dict(t) for t in reversed(simulator.tri_trades[-15:])],
+        "num_trades": simulator.num_tri_trades,
+        "tri_pnl": simulator.tri_pnl,
+    }
+
+
 def connection_status(now: float) -> dict:
     """Clasifica cada stream como live / stale / disconnected (Task 2).
 
@@ -287,6 +350,7 @@ def build_payload(opps: List[Opportunity], last_trade_dict: Optional[dict],
         "markets": state.snapshot(),
         "connection": connection_status(now),
         "demo": demo_payload(now),
+        "triangular": triangular_payload(now),
         "best_spread": best_cross_spread(state, cfg, now),
         "opportunities": [o.to_dict() for o in opps[:12]],
         "last_trade": last_trade_dict,
@@ -374,6 +438,19 @@ async def broadcast_loop() -> None:
             if mid is not None:
                 risk.observe_price(mid, now)
 
+            # Ejecución TRIANGULAR real (autocontenida por venue, sin rebalanceo).
+            # Con fees reales casi nunca es ejecutable: honesto, igual que el
+            # espacial. Se evalúa aquí a 2 Hz; el ranking lo da net EV.
+            tri_opps = detect_triangular(tri_state, cfg, now)
+            tri_top = tri_opps[0] if tri_opps else None
+            if (tri_top is not None and tri_top.executable
+                    and risk.allow_trade(now)):
+                rec = simulator.execute_triangular(tri_top)
+                if rec is not None:
+                    risk.register_trade(rec["pnl"], now)
+                    log.info("TRIANGULAR %s %s pnl=%.4f",
+                             rec["exchange"], rec["direction"], rec["pnl"])
+
             # detect() para la VISTA: refleja la frescura actual (se vacía si los
             # libros quedan obsoletos). La ejecución la lleva el bucle reactivo.
             opps = detect(state, cfg, now)
@@ -394,6 +471,7 @@ async def lifespan(app: FastAPI):
     for client_cls in CLIENT_CLASSES:
         client = client_cls(
             state,
+            multistate=tri_state,
             backoff_initial=cfg.ws_backoff_initial_sec,
             backoff_max=cfg.ws_backoff_max_sec,
         )
@@ -443,7 +521,9 @@ async def health() -> JSONResponse:
         "detection_latency_ms": latency.stats(),
         "dashboard_clients": manager.count,
         "trades": simulator.num_trades,
-        "demo": {"enabled": demo_enabled, "trades": demo_sim.num_trades},
+        "triangular_trades": simulator.num_tri_trades,
+        "demo": {"enabled": demo_enabled, "trades": demo_sim.num_trades,
+                 "tri_trades": demo_sim.num_tri_trades},
     })
 
 

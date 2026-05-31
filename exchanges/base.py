@@ -34,12 +34,16 @@ class ExchangeClient:
         self,
         state: MarketState,
         *,
+        multistate=None,
         backoff_initial: float = 1.0,
         backoff_max: float = 30.0,
         heartbeat_interval: Optional[float] = None,
         heartbeat_message: Optional[Union[str, dict]] = None,
     ) -> None:
         self.state = state
+        # Estado multi-símbolo opcional para el arbitraje triangular (Task 3).
+        # Si es None, el cliente se comporta como antes (solo BTC/USDT espacial).
+        self.multistate = multistate
         self.backoff_initial = backoff_initial
         self.backoff_max = backoff_max
         self.heartbeat_interval = heartbeat_interval
@@ -57,6 +61,28 @@ class ExchangeClient:
     async def handle_message(self, raw: str) -> None:
         """Parsea un mensaje del socket y actualiza el estado compartido."""
         raise NotImplementedError
+
+    # ------------------------------------------------------------------ #
+    # Publicación de cotizaciones (un único punto de escritura)          #
+    # ------------------------------------------------------------------ #
+    def publish(self, symbol: str, bid: float, ask: float,
+                bid_qty: float, ask_qty: float) -> None:
+        """Escribe un top-of-book en el/los estado(s) compartido(s).
+
+        BTC/USDT alimenta el ``MarketState`` espacial (comportamiento de siempre).
+        Cualquier símbolo del triángulo alimenta el ``MultiBookState`` si existe.
+        Así un mismo cliente sirve a la detección espacial y a la triangular sin
+        duplicar conexiones de más de lo necesario.
+        """
+        if symbol == "BTC/USDT":
+            self.state.update_quote(self.name, bid, ask, bid_qty, ask_qty)
+        if self.multistate is not None:
+            self.multistate.update_quote(self.name, symbol, bid, ask, bid_qty, ask_qty)
+
+    def _mark_connected(self, connected: bool, status: str) -> None:
+        self.state.set_connected(self.name, connected, status)
+        if self.multistate is not None:
+            self.multistate.set_connected(self.name, connected, status)
 
     # ------------------------------------------------------------------ #
     # Infraestructura común                                              #
@@ -89,7 +115,7 @@ class ExchangeClient:
             hb_task: Optional[asyncio.Task] = None
             try:
                 self.log.info("conectando a %s", self.url)
-                self.state.set_connected(self.name, False, "connecting")
+                self._mark_connected(False, "connecting")
                 # ping_interval=None: gestionamos el keepalive nosotros (algunos
                 # exchanges esperan un ping a nivel de aplicación, no de protocolo).
                 async with websockets.connect(
@@ -100,7 +126,7 @@ class ExchangeClient:
                     max_queue=256,
                 ) as ws:
                     await self.subscribe(ws)
-                    self.state.set_connected(self.name, True, "connected")
+                    self._mark_connected(True, "connected")
                     self.log.info("conectado a %s", self.name)
                     backoff = self.backoff_initial  # reset tras éxito
 
@@ -116,10 +142,10 @@ class ExchangeClient:
                             self.log.exception("error parseando mensaje en %s", self.name)
 
             except asyncio.CancelledError:
-                self.state.set_connected(self.name, False, "stopped")
+                self._mark_connected(False, "stopped")
                 raise
             except Exception as exc:  # noqa: BLE001 - queremos capturarlo todo
-                self.state.set_connected(self.name, False, f"error: {exc!s}"[:80])
+                self._mark_connected(False, f"error: {exc!s}"[:80])
                 self.log.warning("%s desconectado: %s (reintento en %.1fs)",
                                  self.name, exc, backoff)
             finally:
@@ -135,5 +161,5 @@ class ExchangeClient:
                 pass
             backoff = min(backoff * 2, self.backoff_max)
 
-        self.state.set_connected(self.name, False, "stopped")
+        self._mark_connected(False, "stopped")
         self.log.info("bucle de %s detenido", self.name)

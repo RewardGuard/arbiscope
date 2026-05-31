@@ -1,9 +1,15 @@
-"""Cliente WebSocket de OKX (spot, BTC-USDT).
+"""Cliente WebSocket de OKX (spot).
 
 Canal: ``books5`` -> snapshot de los 5 mejores niveles cada 100 ms. Usamos el
-primer nivel como top-of-book. OKX cierra la conexión si pasan ~30 s sin
-tráfico, así que enviamos un ping ("ping" en texto plano, responde "pong") como
-heartbeat de aplicación.
+primer nivel como top-of-book. Para el triangular (Task 3) suscribimos los tres
+instrumentos del ciclo en un solo mensaje:
+
+    BTC-USDT  (también alimenta la detección espacial)
+    ETH-USDT
+    ETH-BTC
+
+OKX cierra la conexión si pasan ~30 s sin tráfico, así que enviamos un ping
+("ping" en texto plano, responde "pong") como heartbeat de aplicación.
 
 Formato de dato::
 
@@ -16,6 +22,13 @@ from __future__ import annotations
 import json
 
 from exchanges.base import ExchangeClient
+
+# instId del exchange -> clave canónica del estado.
+_SYMBOLS = {
+    "BTC-USDT": "BTC/USDT",
+    "ETH-USDT": "ETH/USDT",
+    "ETH-BTC": "ETH/BTC",
+}
 
 
 class OKXClient(ExchangeClient):
@@ -31,7 +44,7 @@ class OKXClient(ExchangeClient):
     async def subscribe(self, ws) -> None:
         await ws.send(json.dumps({
             "op": "subscribe",
-            "args": [{"channel": "books5", "instId": "BTC-USDT"}],
+            "args": [{"channel": "books5", "instId": inst} for inst in _SYMBOLS],
         }))
 
     async def handle_message(self, raw: str) -> None:
@@ -46,6 +59,9 @@ class OKXClient(ExchangeClient):
                 self.log.warning("OKX error: %s", msg)
             return
 
+        symbol = _SYMBOLS.get((msg.get("arg") or {}).get("instId"))
+        if symbol is None:
+            return
         data = msg.get("data")
         if not data:
             return
@@ -54,8 +70,8 @@ class OKXClient(ExchangeClient):
         asks = book.get("asks") or []
         if not bids or not asks:
             return
-        self.state.update_quote(
-            self.name,
+        self.publish(
+            symbol,
             bid=float(bids[0][0]),
             ask=float(asks[0][0]),
             bid_qty=float(bids[0][1]),

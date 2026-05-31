@@ -1,12 +1,20 @@
-"""Cliente WebSocket de Binance (spot, BTC/USDT).
+"""Cliente WebSocket de Binance (spot).
 
-Canal: ``btcusdt@bookTicker`` -> empuja el mejor bid/ask y sus cantidades en
-cada cambio del top del libro. No requiere mensaje de suscripción (el stream va
-embebido en la URL) ni API key.
+Canal: ``<symbol>@bookTicker`` -> mejor bid/ask y cantidades en cada cambio del
+top del libro. No requiere mensaje de suscripción (los streams van embebidos en
+la URL) ni API key.
 
-Formato de mensaje::
+Para el arbitraje TRIANGULAR (Task 3) usamos el endpoint de STREAMS COMBINADOS
+(``/stream?streams=...``), que multiplexa varios pares en una sola conexión y
+envuelve cada dato como ``{"stream": "...", "data": {...}}``. Suscribimos:
 
-    {"u":400900217,"s":"BTCUSDT","b":"...","B":"...","a":"...","A":"..."}
+    btcusdt@bookTicker  (también alimenta la detección espacial)
+    ethusdt@bookTicker
+    ethbtc@bookTicker
+
+Formato del dato interno::
+
+    {"u":..,"s":"BTCUSDT","b":"..","B":"..","a":"..","A":".."}
 
 donde b/B = bid precio/cantidad y a/A = ask precio/cantidad.
 """
@@ -17,19 +25,32 @@ import json
 
 from exchanges.base import ExchangeClient
 
+# Símbolo del exchange -> clave canónica del estado.
+_SYMBOLS = {
+    "BTCUSDT": "BTC/USDT",
+    "ETHUSDT": "ETH/USDT",
+    "ETHBTC": "ETH/BTC",
+}
+
 
 class BinanceClient(ExchangeClient):
     name = "binance"
-    url = "wss://stream.binance.com:9443/ws/btcusdt@bookTicker"
+    url = ("wss://stream.binance.com:9443/stream?streams="
+           "btcusdt@bookTicker/ethusdt@bookTicker/ethbtc@bookTicker")
 
     async def handle_message(self, raw: str) -> None:
         msg = json.loads(raw)
-        # bookTicker no trae timestamp; usamos hora de recepción (ts=None) para
-        # que el cálculo de "frescura" use un único reloj local.
-        self.state.update_quote(
-            self.name,
-            bid=float(msg["b"]),
-            ask=float(msg["a"]),
-            bid_qty=float(msg["B"]),
-            ask_qty=float(msg["A"]),
+        # Streams combinados: el dato real viene bajo "data".
+        data = msg.get("data", msg)
+        symbol = _SYMBOLS.get(data.get("s"))
+        if symbol is None:
+            return
+        # bookTicker no trae timestamp; usamos hora de recepción para que la
+        # "frescura" use un único reloj local.
+        self.publish(
+            symbol,
+            bid=float(data["b"]),
+            ask=float(data["a"]),
+            bid_qty=float(data["B"]),
+            ask_qty=float(data["A"]),
         )

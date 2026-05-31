@@ -163,14 +163,28 @@
     <div id="spread"></div>
   </section>
 
-  <!-- Oportunidades -->
+  <!-- Oportunidades ESPACIALES -->
   <section class="card col-12">
-    <h2>Oportunidades detectadas — ejecutadas vs. rechazadas (con motivo)</h2>
+    <h2>Arbitraje ESPACIAL (entre exchanges) — ejecutadas vs. rechazadas (con motivo)</h2>
     <table id="opps">
       <thead><tr>
         <th>Par (compra → venta)</th><th>Bruto %</th><th>Bruto $</th>
         <th>Fees $</th><th>Slip $</th><th>Rebal $</th>
         <th>Neto $</th><th>Neto %</th><th>Estado</th><th>Motivo</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <!-- Oportunidades TRIANGULARES (intra-exchange) -->
+  <section class="card col-12">
+    <h2>Arbitraje TRIANGULAR (dentro de un exchange: BTC/USDT · ETH/USDT · ETH/BTC)</h2>
+    <div id="triMeta" class="legend" style="margin-bottom:8px"></div>
+    <table id="tri">
+      <thead><tr>
+        <th>Venue</th><th>Ciclo</th><th>Notional $</th>
+        <th>Bruto %</th><th>Bruto $</th><th>Slip $</th><th>Fees $</th>
+        <th>Neto $</th><th>Neto %</th><th>Estado</th>
       </tr></thead>
       <tbody></tbody>
     </table>
@@ -306,8 +320,51 @@
         <td>${t.partial ? `<span class="tag part">PARCIAL</span>` : ""}</td></tr>`).join("");
     }
     html += `</tbody></table>`;
-    html += `<div class="legend"><b>SIMULADO:</b> dislocación sintética de 0.4% inyectada en un sandbox aparte (MarketState propio, libro de $1M, BD en memoria) con <b>fees REALES 0.10%</b>. No usa cotizaciones reales como ejecutables — existe solo para demostrar el pipeline detección → prioridad → ejecución → fills parciales → rebalanceo → P&L con el MISMO motor y simulador.</div>`;
+    // Carril triangular del demo.
+    const tri = dm.triangular || {};
+    html += `<div style="margin-top:14px; padding-top:10px; border-top:1px solid var(--border)">
+      <b style="color:var(--amber)">Triangular SIMULADO</b> — ciclos intra-venue ejecutados:
+      <b>${tri.num_trades || 0}</b> · P&amp;L: <b class="${sgn(tri.tri_pnl)}">${usd(tri.tri_pnl)}</b></div>`;
+    const tt = tri.recent_trades || [];
+    if (tt.length) {
+      html += `<table style="margin-top:6px"><thead><tr><th>Hora</th><th>Venue</th><th>Ciclo</th><th>Notional $</th><th>Fees $</th><th>P&amp;L $</th><th></th></tr></thead><tbody>`;
+      html += tt.map((t) => `<tr>
+        <td>${hhmmss(t.ts)}</td><td>${t.exchange}</td><td>${t.direction}</td>
+        <td>${usd(t.notional_usdt)}</td><td class="neg">${usd(t.fees)}</td>
+        <td class="${sgn(t.pnl)}"><b>${usd(t.pnl)}</b></td>
+        <td>${t.partial ? `<span class="tag part">PARCIAL</span>` : ""}</td></tr>`).join("");
+      html += `</tbody></table>`;
+    }
+    html += `<div class="legend"><b>SIMULADO:</b> dislocaciones sintéticas (espacial 0.4% y triangular 0.4% en ETH/BTC) inyectadas en un sandbox aparte (estado propio, libro de $1M, BD en memoria) con <b>fees REALES 0.10%</b>. No usa cotizaciones reales como ejecutables — existe solo para demostrar el pipeline detección → prioridad → ejecución → fills parciales → rebalanceo → P&L con el MISMO motor y simulador.</div>`;
     $("demoBody").innerHTML = html;
+  }
+
+  function renderTri(tri) {
+    const tb = $("tri").querySelector("tbody");
+    const meta = $("triMeta");
+    if (!tri) { tb.innerHTML = ""; meta.textContent = ""; return; }
+    meta.innerHTML = `Ciclo autocontenido por venue (sin transferencia on-chain ⇒ <b>sin coste de rebalanceo</b>), pero paga comisión taker en las 3 piernas. ` +
+      `Ejecutadas: <b>${tri.num_trades || 0}</b> · P&amp;L triangular: <b class="${sgn(tri.tri_pnl)}">${usd(tri.tri_pnl)}</b>`;
+    const opps = tri.opportunities || [];
+    if (!opps.length) {
+      tb.innerHTML = `<tr><td colspan="10" class="empty">Sin ciclo triangular rentable ahora (lo normal con fees reales: el mercado intra-venue es eficiente).</td></tr>`;
+      return;
+    }
+    tb.innerHTML = opps.map((o) => {
+      const tag = o.executable ? `<span class="tag exec">EJECUTABLE</span>` : `<span class="tag rej">RECHAZADA</span>`;
+      return `<tr title="${(o.legs || []).join(' | ')}">
+        <td>${o.exchange}</td>
+        <td>${o.direction}</td>
+        <td>${usd(o.notional_usdt)}</td>
+        <td class="${sgn(o.gross_pct)}">${pct(o.gross_pct)}</td>
+        <td>${usd(o.gross_profit)}</td>
+        <td class="neg">${usd(o.slippage_cost)}</td>
+        <td class="neg">${usd(o.fees_total)}</td>
+        <td class="${sgn(o.net_profit)}"><b>${usd(o.net_profit)}</b></td>
+        <td class="${sgn(o.net_pct)}">${pct(o.net_pct)}</td>
+        <td>${tag}</td>
+      </tr>`;
+    }).join("");
   }
 
   function renderQuotes(m) {
@@ -524,6 +581,7 @@
       renderStatus(d);
       renderConn(d.connection);
       renderDemo(d.demo);
+      renderTri(d.triangular);
       renderQuotes(d.markets);
       renderSpread(d.best_spread);
       renderOpps(d.opportunities);

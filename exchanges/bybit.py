@@ -1,9 +1,16 @@
-"""Cliente WebSocket de Bybit (spot, BTCUSDT).
+"""Cliente WebSocket de Bybit (spot).
 
-Canal: ``orderbook.1.BTCUSDT`` -> mejor bid/ask (1 nivel). Bybit envía un
-``snapshot`` inicial y luego ``delta``s; en un delta, un lado vacío significa
-"sin cambios" y una cantidad 0 significa "nivel borrado". Mantenemos el último
-valor conocido y solo actualizamos el lado que llega con cantidad > 0.
+Canal: ``orderbook.1.<SYMBOL>`` -> mejor bid/ask (1 nivel). Para el triangular
+(Task 3) suscribimos los tres símbolos del ciclo:
+
+    orderbook.1.BTCUSDT  (también alimenta la detección espacial)
+    orderbook.1.ETHUSDT
+    orderbook.1.ETHBTC
+
+Bybit envía un ``snapshot`` inicial y luego ``delta``s; en un delta, un lado
+vacío significa "sin cambios" y una cantidad 0 significa "nivel borrado".
+Mantenemos el último valor conocido POR SÍMBOLO y solo actualizamos el lado que
+llega con cantidad > 0.
 
 Bybit cierra a los 20 s sin actividad: enviamos ``{"op":"ping"}`` como heartbeat.
 
@@ -19,6 +26,13 @@ import json
 
 from exchanges.base import ExchangeClient
 
+# Símbolo del exchange -> clave canónica del estado.
+_SYMBOLS = {
+    "BTCUSDT": "BTC/USDT",
+    "ETHUSDT": "ETH/USDT",
+    "ETHBTC": "ETH/BTC",
+}
+
 
 class BybitClient(ExchangeClient):
     name = "bybit"
@@ -28,16 +42,14 @@ class BybitClient(ExchangeClient):
         kwargs.setdefault("heartbeat_interval", 20.0)
         kwargs.setdefault("heartbeat_message", {"op": "ping"})
         super().__init__(state, **kwargs)
-        # Últimos valores conocidos: los deltas pueden traer un solo lado.
-        self._bid = 0.0
-        self._bid_qty = 0.0
-        self._ask = 0.0
-        self._ask_qty = 0.0
+        # Últimos valores conocidos POR SÍMBOLO: los deltas pueden traer un lado.
+        self._last = {sym: {"bid": 0.0, "bid_qty": 0.0, "ask": 0.0, "ask_qty": 0.0}
+                      for sym in _SYMBOLS.values()}
 
     async def subscribe(self, ws) -> None:
         await ws.send(json.dumps({
             "op": "subscribe",
-            "args": ["orderbook.1.BTCUSDT"],
+            "args": [f"orderbook.1.{sym}" for sym in _SYMBOLS],
         }))
 
     async def handle_message(self, raw: str) -> None:
@@ -46,10 +58,15 @@ class BybitClient(ExchangeClient):
         # Respuestas de control: suscripción y pong del heartbeat.
         if msg.get("op") in ("subscribe", "ping", "pong"):
             return
-        if "topic" not in msg:
+        topic = msg.get("topic")
+        if not topic:
+            return
+        data = msg.get("data") or {}
+        symbol = _SYMBOLS.get(data.get("s"))
+        if symbol is None:
             return
 
-        data = msg.get("data") or {}
+        last = self._last[symbol]
         bids = data.get("b") or []
         asks = data.get("a") or []
 
@@ -57,17 +74,17 @@ class BybitClient(ExchangeClient):
         if bids:
             px, sz = float(bids[0][0]), float(bids[0][1])
             if sz > 0:
-                self._bid, self._bid_qty = px, sz
+                last["bid"], last["bid_qty"] = px, sz
         if asks:
             px, sz = float(asks[0][0]), float(asks[0][1])
             if sz > 0:
-                self._ask, self._ask_qty = px, sz
+                last["ask"], last["ask_qty"] = px, sz
 
-        if self._bid > 0 and self._ask > 0:
-            self.state.update_quote(
-                self.name,
-                bid=self._bid,
-                ask=self._ask,
-                bid_qty=self._bid_qty,
-                ask_qty=self._ask_qty,
+        if last["bid"] > 0 and last["ask"] > 0:
+            self.publish(
+                symbol,
+                bid=last["bid"],
+                ask=last["ask"],
+                bid_qty=last["bid_qty"],
+                ask_qty=last["ask_qty"],
             )

@@ -92,6 +92,10 @@ class Simulator:
         self.realized_pnl = 0.0          # suma del P&L de las operaciones
         self.rebalance_cost_total = 0.0  # USDT gastados en rebalanceos
         self.num_rebalances = 0
+        # Triangular (Task 3): ciclos USDT->...->USDT autocontenidos por venue.
+        self.tri_trades: List[dict] = []
+        self.num_tri_trades = 0
+        self.tri_pnl = 0.0
 
         # SQLite (file-based; nada de RDS). Resolvemos las rutas relativas
         # contra el directorio del módulo para que la BD caiga siempre junto al
@@ -119,6 +123,9 @@ class Simulator:
         self.realized_pnl = 0.0
         self.rebalance_cost_total = 0.0
         self.num_rebalances = 0
+        self.tri_trades.clear()
+        self.num_tri_trades = 0
+        self.tri_pnl = 0.0
 
     # ------------------------------------------------------------------ #
     # Métricas derivadas                                                 #
@@ -265,6 +272,54 @@ class Simulator:
         return event
 
     # ------------------------------------------------------------------ #
+    # Ejecución TRIANGULAR (ciclo autocontenido por venue)               #
+    # ------------------------------------------------------------------ #
+    def execute_triangular(self, opp) -> Optional[dict]:
+        """Ejecuta un ciclo triangular en un único venue.
+
+        El ciclo empieza y termina en USDT en el MISMO exchange, recorriendo sus
+        tres libros (BTC/USDT, ETH/USDT, ETH/BTC). Por construcción, los saldos
+        intermedios de BTC y ETH se compran y se venden dentro del ciclo: su
+        efecto NETO en la wallet es cero. Lo único que cambia es el USDT del
+        venue, que varía en el P&L neto del ciclo. Sin transferencias on-chain,
+        así que NO hay coste de rebalanceo (a diferencia del espacial).
+
+        Fill parcial: el notional se recorta al USDT disponible en la wallet del
+        venue; los costes y el neto escalan con la fracción ejecutada.
+        """
+        venue = opp.exchange
+        avail = self.wallets[venue]["USDT"]
+        N = opp.notional_usdt
+        if N <= 0 or avail <= 0:
+            return None
+        fill_usdt = min(N, avail)
+        frac = fill_usdt / N
+        net = opp.net_profit * frac
+        fees = opp.fees_total * frac
+        slippage = opp.slippage_cost * frac
+        partial = fill_usdt < N - 1e-9
+
+        # BTC/ETH netos = 0; solo se actualiza el USDT del venue con el neto.
+        self.wallets[venue]["USDT"] += net
+
+        record = {
+            "ts": opp.ts,
+            "exchange": venue,
+            "direction": opp.direction,
+            "notional_usdt": fill_usdt,
+            "intended_usdt": N,
+            "partial": partial,
+            "fees": fees,
+            "slippage": slippage,
+            "pnl": net,
+        }
+        self.num_tri_trades += 1
+        self.tri_pnl += net
+        self._append_capped(self.tri_trades, record)
+        self._persist_tri_trade(record)
+        return record
+
+    # ------------------------------------------------------------------ #
     # Resumen para el dashboard                                          #
     # ------------------------------------------------------------------ #
     def summary(self, mark_price: float) -> dict:
@@ -280,6 +335,8 @@ class Simulator:
             "portfolio_value": self.portfolio_value(mark_price) if mark_price else None,
             "initial_capital": self.cfg.capital_inicial_usdt,
             "wallets": copy.deepcopy(self.wallets),
+            "num_tri_trades": self.num_tri_trades,
+            "tri_pnl": self.tri_pnl,
         }
 
     # ------------------------------------------------------------------ #
@@ -319,6 +376,12 @@ class Simulator:
                 ts REAL, btc_moved REAL, cost_btc REAL,
                 cost_usdt REAL, num_senders INTEGER
             );
+            CREATE TABLE IF NOT EXISTS tri_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL, exchange TEXT, direction TEXT,
+                notional_usdt REAL, intended_usdt REAL, partial INTEGER,
+                fees REAL, slippage REAL, pnl REAL
+            );
             """
         )
         self._db.commit()
@@ -345,6 +408,16 @@ class Simulator:
              opp.executable_qty, opp.gross_spread, opp.gross_pct, opp.fees_total,
              opp.slippage_cost, opp.rebalance_cost, opp.net_profit, opp.net_pct,
              int(opp.executable), opp.reason),
+        )
+        self._db.commit()
+
+    def _persist_tri_trade(self, r: dict) -> None:
+        self._db.execute(
+            "INSERT INTO tri_trades (ts,exchange,direction,notional_usdt,"
+            "intended_usdt,partial,fees,slippage,pnl) VALUES (?,?,?,?,?,?,?,?,?)",
+            (r["ts"], r["exchange"], r["direction"], r["notional_usdt"],
+             r["intended_usdt"], int(r["partial"]), r["fees"], r["slippage"],
+             r["pnl"]),
         )
         self._db.commit()
 
