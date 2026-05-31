@@ -22,6 +22,10 @@ from typing import Dict
 # EDITABLE: ajusta a tu tier real. Usamos taker porque un arbitraje cruza el   #
 # spread en AMBAS piernas (compra a ask, vende a bid) => siempre taker.        #
 # --------------------------------------------------------------------------- #
+# Comisiones taker por defecto = tier base spot conservador (0.10%). Esta es la
+# tesis HONESTA del proyecto: con costes reales casi todo cruce bruto se rechaza.
+# El toggle del dashboard puede ponerlas a cero ("charity") como vista "y si no
+# hubiera comisiones", pero el DEFAULT es siempre el modo riguroso.
 TAKER_FEES: Dict[str, float] = {
     "binance": 0.0010,  # 0.075% con descuento BNB; 0.10% sin BNB (conservador)
     "okx":     0.0010,  # 0.08% maker / 0.10% taker
@@ -31,6 +35,21 @@ TAKER_FEES: Dict[str, float] = {
 # Coste de retiro de BTC on-chain usado como referencia para el rebalanceo.
 # EDITABLE: depende de la red y del exchange. 0.0004 BTC es un valor habitual.
 WITHDRAWAL_BTC: float = 0.0004
+
+
+# --------------------------------------------------------------------------- #
+# Presets para el toggle del dashboard (con/sin comisiones).                  #
+#   * "real":    tier taker conservador (0.10%) + retiro habitual. SOLO se     #
+#                ejecutan los cruces con beneficio NETO real (>0 tras costes).  #
+#   * "charity": costes a cero. Todo cruce bruto se ejecuta y el capital solo  #
+#                puede crecer (modo demostración visual).                       #
+# Se aplican en caliente con Config.apply_mode(); el motor y el simulador los   #
+# recogen en el siguiente tick.                                                 #
+# --------------------------------------------------------------------------- #
+MODE_PRESETS: Dict[str, Dict[str, float]] = {
+    "real":    {"taker_fee": 0.0010, "withdrawal_btc": 0.0004},
+    "charity": {"taker_fee": 0.0,    "withdrawal_btc": 0.0},
+}
 
 
 @dataclass
@@ -49,16 +68,20 @@ class Config:
     # --- Comisiones (referencias a las constantes de arriba) -------------- #
     taker_fees: Dict[str, float] = field(default_factory=lambda: dict(TAKER_FEES))
     withdrawal_btc: float = WITHDRAWAL_BTC
+    # Modo activo del toggle del dashboard ("real" o "charity"). Por defecto
+    # "real": comisiones reales -> solo se ejecuta beneficio NETO genuino.
+    mode: str = "real"
 
     # --- Capital y fondeo de wallets ------------------------------------- #
     # Capital total simulado (USDT). Se reparte en partes iguales entre los N
     # exchanges y, dentro de cada uno, mitad en USDT y mitad en BTC, porque un
     # arbitraje necesita liquidez en AMBOS activos a cada lado (wallets
     # pre-fondeadas; ver simulator.py y el README para el porqué).
-    capital_inicial_usdt: float = 100_000.0
+    capital_inicial_usdt: float = 100.0  # MODO DEMO "CHARITY": 100 USD para verlos crecer
     # Precio de referencia para fondear la pierna BTC al arrancar (antes de
-    # tener cotización en vivo). EDITABLE; solo afecta al fondeo inicial.
-    reference_price_usdt: float = 100_000.0
+    # tener cotización en vivo). Cercano al precio BTC en vivo para que el valor
+    # inicial de la cartera arranque en ~100 USD. EDITABLE; solo afecta al fondeo.
+    reference_price_usdt: float = 73_500.0
 
     # --- Umbral de ejecución --------------------------------------------- #
     # Beneficio NETO mínimo (USDT) para marcar una oportunidad como ejecutable.
@@ -109,6 +132,19 @@ class Config:
     # --- Reconexión WebSocket -------------------------------------------- #
     ws_backoff_initial_sec: float = 1.0
     ws_backoff_max_sec: float = 30.0
+
+    def apply_mode(self, mode: str) -> None:
+        """Aplica un preset de costes (toggle del dashboard).
+
+        Muta ``taker_fees`` y ``withdrawal_btc`` in situ para que el motor y el
+        simulador, que comparten esta misma instancia, recojan los nuevos costes
+        en el siguiente tick. Lanza ``KeyError`` si el modo no existe.
+        """
+        preset = MODE_PRESETS[mode]
+        for ex in self.taker_fees:
+            self.taker_fees[ex] = preset["taker_fee"]
+        self.withdrawal_btc = preset["withdrawal_btc"]
+        self.mode = mode
 
     def per_exchange_funding(self) -> Dict[str, Dict[str, float]]:
         """Reparte el capital inicial en wallets pre-fondeadas.

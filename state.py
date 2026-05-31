@@ -49,6 +49,15 @@ class MarketState:
 
     def __init__(self, exchanges) -> None:
         self._books: Dict[str, BookTop] = {ex: BookTop() for ex in exchanges}
+        # --- Notificación reactiva (Task 1: detección por evento) ---------- #
+        # Un cliente WS llama update_quote() y, si hay un Event enlazado, lo
+        # dispara para despertar el bucle de detección. Es opcional: en los
+        # auto-tests (sin event loop) queda a None y update_quote sigue siendo
+        # un simple write síncrono.
+        self._dirty_event = None          # type: Optional["object"]
+        self._dirty_armed = True          # ¿el próximo update inicia un lote nuevo?
+        self._first_dirty_ts = 0.0        # ts del update más antiguo sin procesar
+        self.last_update_ts = 0.0         # ts del último update (cualquier exchange)
 
     # --- Escritura (la usan los clientes WS) ----------------------------- #
     def update_quote(
@@ -67,12 +76,40 @@ class MarketState:
         book.bid_qty = bid_qty
         book.ask_qty = ask_qty
         book.ts = ts if ts is not None else time.time()
+        self.last_update_ts = book.ts
+
+        # Despertar al bucle de detección (si hay uno enlazado). El primer update
+        # de un lote fija el ts de referencia para medir la latencia real: cuánto
+        # esperó el dato más antiguo desde su recepción hasta ser evaluado.
+        if self._dirty_event is not None:
+            if self._dirty_armed:
+                self._first_dirty_ts = book.ts
+                self._dirty_armed = False
+            self._dirty_event.set()
 
     def set_connected(self, exchange: str, connected: bool, status: str) -> None:
         """Marca el estado de conexión y un texto de estado para el dashboard."""
         book = self._books[exchange]
         book.connected = connected
         book.last_status = status
+
+    # --- Notificación reactiva (Task 1) --------------------------------- #
+    def bind_update_event(self, event) -> None:
+        """Enlaza un ``asyncio.Event`` que se dispara en cada update de libro."""
+        self._dirty_event = event
+
+    def consume_trigger(self) -> float:
+        """Cierra el lote actual y devuelve el ts del update más antiguo de él.
+
+        Lo llama el bucle de detección justo antes de evaluar: limpia el evento,
+        re-arma el seguimiento para el siguiente lote y devuelve el timestamp de
+        recepción contra el que medir la latencia de detección.
+        """
+        ts = self._first_dirty_ts
+        if self._dirty_event is not None:
+            self._dirty_event.clear()
+        self._dirty_armed = True
+        return ts
 
     # --- Lectura (las usan el motor y el dashboard) ---------------------- #
     def get(self, exchange: str) -> BookTop:

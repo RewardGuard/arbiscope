@@ -20,12 +20,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Deque, List, Optional, Set
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -51,6 +53,44 @@ cfg = CONFIG
 state = MarketState(cfg.exchanges)
 simulator = Simulator(cfg)
 risk = RiskManager(cfg)
+
+
+# --------------------------------------------------------------------------- #
+# Métrica REAL de latencia de detección (Task 1).                             #
+# Mide el tiempo desde el ts de recepción de una cotización hasta que la       #
+# detección la evaluó. Expone p50/p95 para /health y el dashboard.            #
+# --------------------------------------------------------------------------- #
+class LatencyTracker:
+    """Ventana deslizante de latencias de detección (ms) con percentiles."""
+
+    def __init__(self, cap: int = 500) -> None:
+        self._samples: Deque[float] = deque(maxlen=cap)
+
+    def add(self, ms: float) -> None:
+        self._samples.append(ms)
+
+    @staticmethod
+    def _pct(ordered: List[float], p: float) -> float:
+        n = len(ordered)
+        idx = min(n - 1, max(0, math.ceil(p * n) - 1))
+        return ordered[idx]
+
+    def stats(self) -> dict:
+        if not self._samples:
+            return {"p50": None, "p95": None, "last": None, "samples": 0}
+        ordered = sorted(self._samples)
+        return {
+            "p50": round(self._pct(ordered, 0.50), 1),
+            "p95": round(self._pct(ordered, 0.95), 1),
+            "last": round(self._samples[-1], 1),
+            "samples": len(ordered),
+        }
+
+
+latency = LatencyTracker()
+
+# Estado compartido entre el bucle reactivo (ejecuta) y el de difusión (muestra).
+_last_trade: Optional[dict] = None
 
 
 class ConnectionManager:
@@ -117,9 +157,11 @@ def build_payload(opps: List[Opportunity], last_trade_dict: Optional[dict],
         "recent_rebalances": [r.to_dict() for r in reversed(simulator.rebalances[-10:])],
         "summary": simulator.summary(mark),
         "risk": risk.status(),
+        "latency": latency.stats(),
         "clients": manager.count,
         "config": {
             "symbol": cfg.symbol,
+            "mode": cfg.mode,
             "taker_fees": cfg.taker_fees,
             "withdrawal_btc": cfg.withdrawal_btc,
             "umbral_profit_neto_usdt": cfg.umbral_profit_neto_usdt,
@@ -134,30 +176,40 @@ def _dumps(payload: dict) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Bucle del motor: detecta, decide, simula y difunde (una vez por tick).      #
+# Task 1 — Detección REACTIVA desacoplada de la difusión.                     #
+#                                                                             #
+# * detection_loop: se despierta cuando un libro cambia (no en un tick fijo), #
+#   coalesce ráfagas con un debounce corto, mide la latencia real de detección #
+#   y ejecuta. Así una divergencia se detecta en ~ms, no hasta 500ms después.  #
+# * broadcast_loop: empuja el estado al dashboard a su propia cadencia (~0.5s) #
+#   para que la UI sea fluida sin acoplar la velocidad de detección a ella.    #
+# Ambos comparten el RiskManager y el Simulator (un solo proceso, sin locks).  #
 # --------------------------------------------------------------------------- #
-async def engine_loop() -> None:
-    log.info("bucle del motor iniciado (tick=%.2fs)", cfg.tick_interval_sec)
+DEBOUNCE_SEC = 0.015  # coalesce una ráfaga de updates (~10-20ms) en una evaluación
+
+
+async def detection_loop(dirty: asyncio.Event) -> None:
+    """Evalúa la detección reactivamente y ejecuta. Mide latencia real."""
+    log.info("bucle de detección reactivo iniciado (debounce=%.0fms)",
+             DEBOUNCE_SEC * 1000)
+    global _last_trade
     while True:
         try:
-            await asyncio.sleep(cfg.tick_interval_sec)
+            await dirty.wait()
+            await asyncio.sleep(DEBOUNCE_SEC)        # coalesce la ráfaga
+            trigger_ts = state.consume_trigger()     # ts del dato más antiguo del lote
             now = time.time()
 
-            # Señal de riesgo: movimiento del precio de referencia.
-            mid = reference_mid(now)
-            if mid is not None:
-                risk.observe_price(mid, now)
-
             opps = detect(state, cfg, now)
-            top = opps[0] if opps else None
+            if trigger_ts > 0.0:
+                latency.add(max(0.0, (now - trigger_ts) * 1000.0))
 
-            last_trade_dict = None
-            allow = risk.allow_trade(now)
-            if top is not None and top.executable and allow:
+            top = opps[0] if opps else None
+            if top is not None and top.executable and risk.allow_trade(now):
                 trade = simulator.execute(top)
                 if trade is not None:
                     risk.register_trade(trade.pnl, now)
-                    last_trade_dict = trade.to_dict()
+                    _last_trade = trade.to_dict()
                     log.info("EJECUTADA %s->%s qty=%.5f pnl=%.2f",
                              trade.buy_exchange, trade.sell_exchange,
                              trade.qty, trade.pnl)
@@ -166,12 +218,33 @@ async def engine_loop() -> None:
             if top is not None and (top.executable or
                                     (cfg.persist_rejected and top.gross_spread > 0)):
                 simulator.record_opportunity(top)
-
-            await manager.broadcast(_dumps(build_payload(opps, last_trade_dict, now)))
         except asyncio.CancelledError:
             raise
         except Exception:  # nunca dejar morir el bucle por un fallo puntual
-            log.exception("error en el bucle del motor")
+            log.exception("error en el bucle de detección")
+
+
+async def broadcast_loop() -> None:
+    """Construye y difunde el payload al dashboard a cadencia fija (~0.5s)."""
+    log.info("bucle de difusión iniciado (cada %.2fs)", cfg.tick_interval_sec)
+    while True:
+        try:
+            await asyncio.sleep(cfg.tick_interval_sec)
+            now = time.time()
+
+            # Señal de riesgo: movimiento del precio de referencia (muestreo 2Hz).
+            mid = reference_mid(now)
+            if mid is not None:
+                risk.observe_price(mid, now)
+
+            # detect() para la VISTA: refleja la frescura actual (se vacía si los
+            # libros quedan obsoletos). La ejecución la lleva el bucle reactivo.
+            opps = detect(state, cfg, now)
+            await manager.broadcast(_dumps(build_payload(opps, _last_trade, now)))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # nunca dejar morir el bucle por un fallo puntual
+            log.exception("error en el bucle de difusión")
 
 
 # --------------------------------------------------------------------------- #
@@ -189,11 +262,17 @@ async def lifespan(app: FastAPI):
         )
         clients.append(client)
         tasks.append(asyncio.ensure_future(client.run()))
-    tasks.append(asyncio.ensure_future(engine_loop()))
+
+    # Task 1: evento de "libro sucio" que despierta la detección reactiva.
+    dirty_event = asyncio.Event()
+    state.bind_update_event(dirty_event)
+    tasks.append(asyncio.ensure_future(detection_loop(dirty_event)))
+    tasks.append(asyncio.ensure_future(broadcast_loop()))
 
     app.state.clients = clients
     app.state.tasks = tasks
-    log.info("ArbiScope arrancado: %d streams + motor", len(clients))
+    log.info("ArbiScope arrancado: %d streams + detección reactiva + difusión",
+             len(clients))
     try:
         yield
     finally:
@@ -216,12 +295,38 @@ app = FastAPI(title="ArbiScope", version="1.0", lifespan=lifespan)
 @app.get("/health")
 async def health() -> JSONResponse:
     now = time.time()
+    fresh = state.fresh_books(now, cfg.stale_after_sec)
     return JSONResponse({
         "status": "ok",
         "connected": {ex: state.get(ex).connected for ex in cfg.exchanges},
+        "fresh": {ex: (ex in fresh) for ex in cfg.exchanges},
+        "detection_latency_ms": latency.stats(),
         "dashboard_clients": manager.count,
         "trades": simulator.num_trades,
     })
+
+
+@app.post("/mode")
+async def set_mode(payload: dict = Body(...)) -> JSONResponse:
+    """Cambia el modo de costes (toggle del dashboard) y reinicia la simulación.
+
+    ``{"mode": "real"}``    -> comisiones reales; solo ejecuta beneficio NETO > 0.
+    ``{"mode": "charity"}`` -> costes a cero; ejecuta todo cruce (modo demo).
+
+    Resetea wallets, métricas y circuit breaker para que cada modo arranque
+    como un experimento limpio en ~100 USD.
+    """
+    mode = (payload or {}).get("mode")
+    if mode not in ("real", "charity"):
+        return JSONResponse(
+            {"error": "modo inválido; usa 'real' o 'charity'"}, status_code=400
+        )
+    cfg.apply_mode(mode)
+    simulator.reset()
+    risk.reset()
+    log.info("modo -> %s (fees=%s, retiro=%s BTC)",
+             mode, cfg.taker_fees, cfg.withdrawal_btc)
+    return JSONResponse({"status": "ok", "mode": mode})
 
 
 @app.websocket("/ws")

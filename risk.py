@@ -108,6 +108,16 @@ class RiskManager:
         self.pause_reason = ""
         self.consecutive_losses = 0
 
+    def reset(self) -> None:
+        """Reinicia el estado del breaker (para el toggle de modo del dashboard)."""
+        self.consecutive_losses = 0
+        self.paused = False
+        self.pause_reason = ""
+        self.paused_until = 0.0
+        self.trip_count = 0
+        self._prices.clear()
+        self._last_move_pct = 0.0
+
     def status(self) -> dict:
         return {
             "paused": self.paused,

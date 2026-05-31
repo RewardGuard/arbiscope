@@ -32,6 +32,16 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
   .dot.off { background: var(--red); }
+  .modeToggle { display: inline-flex; border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; }
+  .modeToggle button { background: var(--panel2); color: var(--muted); border: 0;
+    padding: 6px 14px; font-size: 12px; font-weight: 600; cursor: pointer;
+    font-family: inherit; transition: background .15s, color .15s; }
+  .modeToggle button.active { color: #fff; }
+  .modeToggle button.active[data-mode="real"] { background: var(--accent); }
+  .modeToggle button.active[data-mode="charity"] { background: var(--green); color: #06210f; }
+  .modeToggle button:hover:not(.active) { color: var(--txt); }
+  .modehint { color: var(--muted); font-size: 11px; margin-top: 4px; text-align: right; }
   main { padding: 16px 20px; display: grid; gap: 16px;
          grid-template-columns: repeat(12, 1fr); }
   .card { background: var(--panel); border: 1px solid var(--border);
@@ -89,7 +99,14 @@
     <h1>Arbi<span>Scope</span></h1>
     <div class="sub">Detección y simulación de arbitraje BTC/USDT · rentabilidad NETA tras fees, slippage y rebalanceo</div>
   </div>
-  <div id="statusbar"></div>
+  <div style="display:flex; flex-direction:column; align-items:flex-end; gap:8px;">
+    <div class="modeToggle" id="modeToggle">
+      <button data-mode="charity" id="btnCharity">Sin comisiones</button>
+      <button data-mode="real" id="btnReal">Con comisiones</button>
+    </div>
+    <div id="statusbar"></div>
+    <div class="modehint" id="modehint"></div>
+  </div>
 </header>
 
 <main>
@@ -186,6 +203,10 @@
     for (const ex of Object.keys(m)) {
       const on = m[ex].connected;
       html += `<span class="pill"><span class="dot ${on ? "on" : "off"}"></span>${ex}</span>`;
+    }
+    const L = d.latency;
+    if (L && L.samples > 0) {
+      html += `<span class="pill" title="Latencia REAL de detección: del timestamp de recepción de la cotización a su evaluación. Detección reactiva por evento (no tick fijo).">⚡ detección p50 ${L.p50}ms · p95 ${L.p95}ms</span>`;
     }
     html += `<span class="pill">👁 ${d.clients} dashboards</span>`;
     $("statusbar").innerHTML = html;
@@ -343,6 +364,36 @@
       `${pnlSeries.length} puntos · P&L neto actual ${usd(last)}`;
   }
 
+  // ---- Toggle de modo (con / sin comisiones) -------------------------- //
+  let currentMode = null;
+  const MODE_HINTS = {
+    charity: "Sin comisiones: se ejecuta todo cruce y el capital solo crece (demo).",
+    real: "Con comisiones (0.10%): solo ejecuta operaciones con beneficio NETO real.",
+  };
+  function renderMode(c) {
+    if (!c || !c.mode) return;
+    if (c.mode !== currentMode) {
+      currentMode = c.mode;
+      document.querySelectorAll(".modeToggle button").forEach((b) =>
+        b.classList.toggle("active", b.dataset.mode === c.mode));
+      $("modehint").textContent = MODE_HINTS[c.mode] || "";
+    }
+  }
+  async function setMode(mode) {
+    try {
+      await fetch("/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      // Reinicio limpio en cliente: la simulación arranca de nuevo en ~$100.
+      pnlSeries.length = 0;
+      drawChart();
+    } catch (e) { /* el próximo tick reflejará el estado real */ }
+  }
+  document.querySelectorAll(".modeToggle button").forEach((b) =>
+    b.addEventListener("click", () => setMode(b.dataset.mode)));
+
   // ---- WebSocket ------------------------------------------------------ //
   let ws, retry = 1000;
   function connect() {
@@ -363,6 +414,7 @@
       renderRisk(d.risk);
       renderWallets(d.summary);
       renderFooter(d.config);
+      renderMode(d.config);
       if (d.summary) {
         pnlSeries.push({ t: d.ts, v: d.summary.cumulative_pnl });
         if (pnlSeries.length > MAX_POINTS) pnlSeries.shift();

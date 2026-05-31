@@ -102,6 +102,24 @@ class Simulator:
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._init_db()
 
+    def reset(self) -> None:
+        """Reinicia wallets y métricas en memoria (para el toggle de modo).
+
+        Vuelve a fondear desde cero con el capital de la config y limpia todo el
+        estado acumulado, de modo que cada modo arranca como un experimento
+        limpio (~100 USD). El histórico en SQLite se conserva intacto.
+        """
+        self.wallets = self.cfg.per_exchange_funding()
+        self.initial_wallets = copy.deepcopy(self.wallets)
+        self.trades.clear()
+        self.rebalances.clear()
+        self.num_trades = 0
+        self.wins = 0
+        self.losses = 0
+        self.realized_pnl = 0.0
+        self.rebalance_cost_total = 0.0
+        self.num_rebalances = 0
+
     # ------------------------------------------------------------------ #
     # Métricas derivadas                                                 #
     # ------------------------------------------------------------------ #
